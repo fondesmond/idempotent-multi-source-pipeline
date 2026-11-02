@@ -1,10 +1,8 @@
 # Idempotent Multi-Source Data Pipeline (Medallion Architecture)
 
-I built this project to practise the parts of data engineering that usually only show up when something goes wrong in production: rerunning a job that half failed, reloading data that turned out to be bad, rows that arrive late, and sources that change shape without warning.
+I built this project to practise the parts of data engineering that usually only show up when something goes wrong in production: rerunning a job that half failed, reloading data that turned out to be bad, rows that arrive late, sources that change shape without warning, and volume that suddenly grows.
 
-So instead of one clean source, the pipeline pulls from four messy ones, each with its own way of delivering data and its own failure modes, lands them in BigQuery, and models them with dbt. Every guarantee in this README was tested against real runs, and the numbers in the "What I tested" section come from those runs.
-
-The project is still in progress. Ingestion, the dbt models and the backfill process are done and tested. Airflow is set up in Docker and the DAG is the next piece.
+So instead of one clean source, the pipeline pulls from four messy ones, each with its own way of delivering data and its own failure modes, lands them in BigQuery, models them with dbt, and runs on a schedule with Airflow. Every guarantee in this README was tested against real runs, and the numbers in the "What I tested" and "10x volume test" sections come from those runs.
 
 ---
 
@@ -15,20 +13,22 @@ CSV files ─────────────┐
 Order-status API ──────┤
 Legacy customers DB ───┼──▶  raw (bronze)  ──▶  staging (silver)  ──▶  marts (gold)
 Modern customers DB ───┘      BigQuery            dbt                   dbt
+
+                        all orchestrated by Airflow every 10 minutes
 ```
 
 | Source | Simulates | Deliberate problems built in |
 |---|---|---|
 | CSV files | a partner dropping order files on a schedule | late rows, exact duplicate rows, a new column (`payment_method`) appearing after file 10 |
 | Order-status API (FastAPI) | a live, paginated event API that keeps producing data | backdated events (late data), a new field (`carrier_name`) appearing after event 80, cursor pagination |
-| Legacy customer DB (Postgres) | an old system: `full_name`, `signup_date` | inserts and updates every 5 seconds |
+| Legacy customer DB (Postgres) | an old system: `full_name`, `signup_date` | inserts and updates every few seconds |
 | Modern customer DB (Postgres) | a newer system: `first_name`/`last_name`, `created_at` | same customers as legacy sometimes, under different IDs |
 
 The four sources are unrelated business domains, so the gold layer has one mart per domain rather than one joined model.
 
 ## Stack
 
-Python, FastAPI, PostgreSQL (Docker), BigQuery, dbt Core, Airflow (Docker, in progress).
+Python, FastAPI, PostgreSQL, Docker, BigQuery, dbt Core, Airflow.
 
 ---
 
@@ -51,11 +51,30 @@ Python, FastAPI, PostgreSQL (Docker), BigQuery, dbt Core, Airflow (Docker, in pr
 |---|---|
 | `fct_orders` | sales: one row per order, with the real order time so late orders land on the right day |
 | `fct_order_status_events` | fulfilment: one row per status change, with `changed_by_type` (system or agent) |
-| `dim_customers` | one row per real person across both customer systems, matched by email |
+| `dim_customers` | one row per real person across both customer systems, matched by email, listing every account they hold |
 
 Every mart has a `computed_at` column: the time the row was added or last changed. Coming from an analyst background, I know dashboard users always ask "when did this data last update?", and `max(computed_at)` answers that honestly. Because the marts are incremental, it only moves when records really were added or changed, not every time the job runs.
 
 Each source's staging and mart models share a dbt tag (`csv_orders`, `api_events`, `db_customers`), so a source can be built, or rebuilt, on its own.
+
+---
+
+## Orchestration
+
+Airflow runs in Docker from the repo's `airflow/` folder. The project's Python packages and dbt live in their own virtual environment inside the image, separate from Airflow's, so their versions can't clash.
+
+One DAG runs every 10 minutes with three independent branches:
+
+```
+ingest_csv ──▶ dbt_build_csv_orders
+ingest_api ──▶ dbt_build_api_events
+ingest_db  ──▶ dbt_build_db_customers
+```
+
+- Each dbt build waits only for its own source's ingestion, so one broken source doesn't stop the other two. This happened for real during testing: the CSV branch failed twice while the API and database branches kept running and succeeding.
+- `max_active_runs=1`, so two runs never read the same checkpoint at the same time.
+- Airflow builds the **prod** target (clean `staging` and `marts` datasets), while manual development runs write to separate `dev` datasets.
+- The three dbt builds run at the same time from the same project folder, so each gets its own target and log path to stop them overwriting each other's working files.
 
 ---
 
@@ -108,14 +127,57 @@ Backfill runs never move the normal checkpoint.
 | API backfill (raw) | deleted and reloaded sequences 30 to 40: 11 events, no duplicates, checkpoint untouched |
 | Database backfill (raw) | 48 deleted rows restored with `--backfill-since` / `--backfill-until` |
 | Empty-table recovery | deleted all API staging rows, normal run reloaded them |
+| Scheduled runs in prod | raw, staging and marts matched after Airflow runs: 1,072 orders at every layer, every customer account carried through, 658 people in `dim_customers` |
+
+---
+
+## 10x volume test
+
+I wanted to know what happens if the business grows and every source produces ten times as much data. I increased all three generators tenfold (rows per CSV file, API event rate, database change rate), reset everything to a clean start, and let Airflow run on its normal 10-minute schedule.
+
+### Results
+
+| Task | Normal volume | 10x volume |
+|---|---|---|
+| CSV ingestion | ~22 seconds | seconds |
+| Database ingestion | ~9 seconds | seconds |
+| All three dbt builds | ~20 seconds each | seconds |
+| **API ingestion** | **~3 minutes 50 seconds** | **~54 minutes** |
+| Whole run | ~4 minutes 20 seconds | ~55 minutes |
+
+At normal volume the whole run already spent most of its time waiting for API ingestion. At 10x, a single run took over five times longer than the schedule allows, so each new run had to queue behind the last and the pipeline fell further behind every cycle.
+
+### Cause
+
+The difference isn't the amount of data, it's **how many trips to BigQuery each script makes**.
+
+- **CSV** loads a whole file in one load job.
+- **Databases** collect every changed row first, then insert them all in one call: about two calls per database per run, however many customers changed.
+- **API** inserts **one event at a time**, plus a separate call to log each event. At 10x that's around 3,000 events and 6,000 calls per run.
+
+Each call only takes a fraction of a second, but thousands of them add up. At normal volume ingestion handled about 1.3 events a second; at 10x the API produces 5 a second, so the backlog grows faster than it can be cleared and the pipeline can never catch up.
+
+In short, the API ingestion is **scheduled like a batch job** (it collects everything since the last run) but **writes like a stream** (one row at a time). It gets a batch job's backlog with a stream's per-row cost.
+
+### How I'd fix it in production
+
+Both patterns exist in real systems; each just belongs in its own setup.
+
+**Option 1: keep it scheduled, write in batches.** The usual answer for an API pulled on a schedule. Insert each page of events (or the whole run) in one call, write their log rows in one call, then save the checkpoint after each batch. The API already returns events in pages, so a page is the natural batch. Thousands of calls become a handful, the same way the CSV and database ingestion already work, and the rerun guarantees stay the same because the checkpoint is still saved after the data.
+
+**Option 2: make it a real stream.** If the business needs events within seconds, replace the scheduled pull with a continuously running consumer (for example Pub/Sub with Apache Beam or Dataflow, as in my stockout detection project). It never builds up a backlog, can scale out with more workers when volume grows, and still writes to BigQuery in small batches under the hood.
+
+**The general rule:** scheduled pulls should write in batches; per-event writes belong in always-on consumers built to scale.
 
 ---
 
 ## Known limitations
 
+- **API ingestion doesn't keep up at 10x volume.** See the 10x volume test above for the cause and the fix.
 - **Full refresh doesn't scale to very large tables.** At scale I'd partition the marts by date and use dbt's `insert_overwrite` strategy, which rewrites only the affected days. Unlike a merge, it removes rows that are no longer in the source for those days, so a backfill wouldn't need a full rebuild.
 - **New columns are stored as text.** When a source adds a column, ingestion adds it to the raw table as text, whatever kind of value it really holds, because it can't safely guess the type of a column it has never seen. Both new columns in this project are text anyway, but a new number or date column would need converting to the right type in staging before use.
 - **A full refresh resets `computed_at`** for every row in that mart. After a backfill, "last updated" shows the backfill time, which I think is fair, since the data did change.
+- **No failure alerts.** A failed run is only visible in the Airflow UI. In production I'd add an `on_failure_callback` that posts to Slack (or similar), so a failure reaches someone without them having to look.
 
 ---
 
@@ -153,6 +215,8 @@ Put the service account key in `.secrets/gcp-key.json` and export it:
 export GOOGLE_APPLICATION_CREDENTIALS="$PWD/.secrets/gcp-key.json"
 ```
 
+`~/.dbt/profiles.yml` needs a `dev` and a `prod` BigQuery target that read the key from `GOOGLE_APPLICATION_CREDENTIALS`.
+
 Start the two customer databases:
 
 ```bash
@@ -170,22 +234,31 @@ python3 data_generation/generate_csv_source.py
 python3 data_generation/generate_db_sources.py
 ```
 
-Ingest:
+### Run it on a schedule with Airflow
+
+```bash
+cd airflow
+docker compose build
+docker compose up airflow-init
+docker compose up -d
+```
+
+Open `http://localhost:8080` (login `airflow` / `airflow`) and unpause `idempotent_multi_source_pipeline`. It runs every 10 minutes and builds the prod datasets. The containers reach the databases and the mock API on your machine through `host.docker.internal`.
+
+### Or run each step by hand
 
 ```bash
 python3 ingestion/ingest_csv.py
 python3 ingestion/ingest_api.py
 python3 ingestion/ingest_db.py
-```
 
-Build the models (`~/.dbt/profiles.yml` needs a `dev` and a `prod` target for BigQuery):
-
-```bash
 cd dbt_project
 dbt build                          # everything, dev target
 dbt build -s tag:csv_orders        # one source
 dbt build --target prod            # clean staging/marts datasets
 ```
+
+Don't run ingestion by hand while the Airflow DAG is switched on, or the two can read the same checkpoint at once.
 
 ---
 
@@ -196,13 +269,7 @@ data_generation/   the four fake sources
 ingestion/         one ingestion script per source type
 dbt_project/       staging and mart models, tests, schema macro
 airflow/           Dockerfile and docker-compose for Airflow
-dags/              Airflow DAG (in progress)
-docs/              architecture notes (in progress)
+dags/              the pipeline DAG
 ```
 
----
 
-## What's next
-
-1. **Airflow DAG**: ingestion then dbt for each source as independent branches, every 10 minutes.
-2. **10x volume test**: raise every source's volume tenfold, find what breaks, and document the fixes.
